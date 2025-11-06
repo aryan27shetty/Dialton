@@ -1,67 +1,67 @@
 #pragma once
-#include "link_monitor.h"
 #include <Arduino.h>
+#include "link_monitor.h"
+#include "../config_pins.h"
 
-enum class LinkState { NORMAL, DEGRADED, SWITCHING, STABILIZING };
-
-struct FsmParams {
-  float snrDegraded = -7.0f;
-  float snrSwitch   = -10.0f;
-  uint32_t dwellDegradedMs = 300;
-  uint32_t dwellSwitchMs   = 200;
-  uint32_t stabilizeOkMs   = 1000;
-};
+enum class FailoverState { PRIMARY, DEGRADED, FAILOVER };
 
 class FailoverFSM {
-public:
-  FailoverFSM(const FsmParams& p) : P(p) {}
-
-  void tick(LinkMonitor& mon, uint32_t nowMs) {
-    float snr = mon.snrAvg();
-
-    switch (state_) {
-      case LinkState::NORMAL:
-        if (!isnan(snr) && snr < P.snrDegraded) {
-          if (t0_ == 0) t0_ = nowMs;
-          if (nowMs - t0_ > P.dwellDegradedMs)
-            transition(LinkState::DEGRADED, nowMs, " DEGRADED");
-        } else t0_ = 0;
-        break;
-
-      case LinkState::DEGRADED:
-        if (!isnan(snr) && snr < P.snrSwitch) {
-          if (t1_ == 0) t1_ = nowMs;
-          if (nowMs - t1_ > P.dwellSwitchMs)
-            transition(LinkState::SWITCHING, nowMs, " SWITCHING");
-        } else if (snr >= P.snrDegraded) {
-          transition(LinkState::NORMAL, nowMs, "DEGRADED - NORMAL");
-        }
-        break;
-
-      case LinkState::SWITCHING:
-        transition(LinkState::STABILIZING, nowMs, "SWITCH DONE - STABILIZING");
-        break;
-
-      case LinkState::STABILIZING:
-        if (!isnan(snr) && snr >= P.snrDegraded) {
-          if (t2_ == 0) t2_ = nowMs;
-          if (nowMs - t2_ > P.stabilizeOkMs)
-            transition(LinkState::NORMAL, nowMs, "STABLE - NORMAL");
-        } else t2_ = 0;
-        break;
+  public:
+    void begin() {
+      state = FailoverState::PRIMARY;
+      belowThresholdSince = 0;
     }
-  }
 
-  LinkState state() const { return state_; }
+    void update(const LinkMonitor& mon) {
+      float health = mon.linkHealthPct();
+      uint32_t now = millis();
 
-private:
-  void transition(LinkState s, uint32_t ms, const char* msg) {
-    Serial.printf("[FSM] %s @%lu ms\n", msg, (unsigned long)ms);
-    state_ = s;
-    t0_ = t1_ = t2_ = 0;
-  }
+      switch (state) {
+        case FailoverState::PRIMARY:
+          if (health < HEALTH_FAILOVER_MIN) {
+            if (belowThresholdSince == 0) belowThresholdSince = now;
+            if (now - belowThresholdSince > 3000) state = FailoverState::DEGRADED;
+          } else {
+            belowThresholdSince = 0;
+          }
+          break;
 
-  const FsmParams P;
-  LinkState state_ = LinkState::NORMAL;
-  uint32_t t0_=0, t1_=0, t2_=0;
+        case FailoverState::DEGRADED:
+          if (health < HEALTH_FAILOVER_MIN) {
+            if (now - belowThresholdSince > 7000) state = FailoverState::FAILOVER;
+          } else {
+            state = FailoverState::PRIMARY;
+            belowThresholdSince = 0;
+          }
+          break;
+
+        case FailoverState::FAILOVER:
+          // Remain until health is consistently > threshold
+          if (health > (HEALTH_FAILOVER_MIN + 10)) {
+            // require 5s above threshold to recover
+            if (recoverSince == 0) recoverSince = now;
+            if (now - recoverSince > 5000) {
+              state = FailoverState::PRIMARY;
+              belowThresholdSince = 0;
+              recoverSince = 0;
+            }
+          } else {
+            recoverSince = 0;
+          }
+          break;
+      }
+    }
+
+    FailoverState get() const { return state; }
+
+    void print() const {
+      const char* name = (state == FailoverState::PRIMARY) ? "PRIMARY" :
+                         (state == FailoverState::DEGRADED) ? "DEGRADED" : "FAILOVER";
+      Serial.printf("[FSM] State: %s\n", name);
+    }
+
+  private:
+    FailoverState state = FailoverState::PRIMARY;
+    uint32_t belowThresholdSince = 0;
+    uint32_t recoverSince = 0;
 };

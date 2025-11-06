@@ -1,39 +1,105 @@
 #include "radio_hal.h"
-#include <Arduino.h>
+#include "../config_pins.h"
 
-// SIMULATED radio
-class RadioHAL_Sim : public RadioHAL {
-public:
-  bool begin(uint32_t freqHz, int, int, int) override {
-    Serial.printf("[SIM] Virtual Radio started @ %.1f MHz\n", freqHz / 1e6);
-    startMs = millis();
-    return true;
+#ifndef SIMULATE
+  #include <RadioLib.h>
+
+  // ====== Pin mapping (adjust to your wiring) ======
+  // Example for common ESP32 wiring:
+  //  NSS/CS: 5,  DIO1: 26,  NRST: 27,  BUSY: 25
+  static Module*   _mod = nullptr;
+  static SX1262*   _radio = nullptr;
+
+  static const int PIN_NSS  = 5;
+  static const int PIN_DIO1 = 26;
+  static const int PIN_NRST = 27;
+  static const int PIN_BUSY = 25;
+#endif
+
+bool RadioHAL::begin() {
+#ifdef SIMULATE
+  _simNextDueMs = millis() + 500;
+  _simId = 0;
+  return true;
+#else
+  _mod = new Module(PIN_NSS, PIN_DIO1, PIN_NRST, PIN_BUSY, SPI, SPISettings());
+  _radio = new SX1262(_mod);
+
+  int state = _radio->begin(RF_FREQUENCY_MHZ,
+                            LORA_BW_KHZ,
+                            LORA_SF,
+                            LORA_CR,
+                            RADIOLIB_SX126X_SYNC_WORD_PRIVATE,
+                            LORA_TX_POWER_DBM);
+  if (state != RADIOLIB_ERR_NONE) {
+    Serial.printf("[RADIO] begin() failed, code=%d\n", state);
+    return false;
   }
 
-  bool send(const uint8_t*, size_t) override {
-    delay(5);   // pretend TX delay
-    return true;
+  // Use public/private sync as desired
+  _radio->setSyncWord(LORA_SYNC_WORD);
+
+  // Enable CRC
+  _radio->setCRC(true);
+
+  // Start in receive mode
+  _radio->startReceive();
+  Serial.println("[RADIO] SX1262 ready (RX)");
+  return true;
+#endif
+}
+
+bool RadioHAL::receiveOnce(RadioPacket& out) {
+#ifdef SIMULATE
+  // ===== Simulation model =====
+  uint32_t now = millis();
+  if (now < _simNextDueMs) return false;
+
+  // Schedule next packet with jitter around mean
+  // mean = SIM_MEAN_PERIOD_MS, add +/- up to 60 ms
+  int jitter = random(-60, 61);
+  uint32_t period = SIM_MEAN_PERIOD_MS + (uint32_t)max(0, SIM_MEAN_PERIOD_MS + jitter);
+  _simNextDueMs = now + period;
+
+  out.id = ++_simId;
+  out.timestampMs = now;
+  out.length = random(20, 41);                    // 20..40 bytes
+  out.rssi = - (float)random(85, 110);            // -85 .. -109 dBm
+  out.snr  = (float)random(0, 120) / 10.0f;       // 0.0 .. 12.0 dB
+
+  // Simulate CRC error ~ 8%
+  out.crcOk = (random(0, 100) >= 8);
+  out.retries = 0;
+  return true;
+#else
+  // ===== Real radio receive =====
+  // Non-blocking poll: check if a packet is ready
+  int state = _radio->readData(NULL, 0); // peek status
+  if (state == RADIOLIB_ERR_RX_TIMEOUT) {
+    return false;
   }
 
-  int receive(uint8_t* out, size_t maxLen, RadioMetrics& m) override {
-    if (millis() - lastRxMs < 40) return -1;   // ~25 Hz fake packets
-    lastRxMs = millis();
-    counter++;
-    if (maxLen >= 2) { out[0] = counter & 0xFF; out[1] = (counter >> 8) & 0xFF; }
+  String str;
+  state = _radio->readData(str);
+  uint32_t now = millis();
 
-    // Simulate gradual fade / recovery
-    float phase = (millis() - startMs) / 3000.0;
-    m.rssi_dBm = -60 - 15 * sin(phase);          // oscillates −60 → −75 dBm
-    m.snr_dB   =  10 - 20 * fabs(sin(phase));    // sometimes strong, sometimes weak
-    return 2; // bytes received
-  }
+  out.id = 0;                 // Unless your sender embeds an ID in payload
+  out.timestampMs = now;
+  out.length = str.length();
+  out.retries = 0;
 
-  void setOutputPower(int) override {}
+  // Determine CRC ok based on state
+  out.crcOk = (state == RADIOLIB_ERR_NONE);
 
-private:
-  uint32_t startMs = 0, lastRxMs = 0;
-  int counter = 0;
-};
+  // Get RSSI/SNR
+  // For SX1262, getPacketStatus gives RSSI/SNR like below:
+  float rssi, snr, signalRssi;
+  _radio->getPacketStatus(&rssi, &snr, &signalRssi);
+  out.rssi = rssi;
+  out.snr  = snr;
 
-// Factory function used by main.cpp
-RadioHAL* makeRadio() { static RadioHAL_Sim sim; return &sim; }
+  // Restart RX for next packet
+  _radio->startReceive();
+  return true;
+#endif
+}
